@@ -8,6 +8,7 @@ from __future__ import annotations
 import env_knobs
 import itertools
 import math
+import re
 import time
 import numpy as np
 from contextlib import contextmanager
@@ -6108,8 +6109,10 @@ def _route_multipoint_main_impl(
         # islands' cells existed only on one layer, so the route paid a
         # fresh via to reach copper the island already spans.
         _vs = _vias_by_comp.get(_cid, [])
+        _p1_no_t = bool(env_knobs.NO_T_JUNCTIONS) and not _is_ground_net_for_no_t(pcb_data, net_id)
         _pts = _clear_launch_rows(
-            get_all_segment_tap_points(_segs, coord, layer_names, vias=_vs),
+            get_all_segment_tap_points(_segs, coord, layer_names, vias=_vs,
+                                       no_t_junctions=_p1_no_t),
             obstacles, coord, pcb_data, net_id)
         # Keyed by cell, valued by the OWNER float point of that cell --
         # the conversion below welds the route to the owner of the cell
@@ -6708,11 +6711,71 @@ def _clear_launch_rows(rows, obstacles, coord, pcb_data, net_id, bounds=None):
     return out
 
 
+_NO_T_GROUND_NET_RE = re.compile(r"^(?:gnd|agnd|dgnd|pgnd|vss|gnd_[a-z0-9_]+)$", re.IGNORECASE)
+
+
+def _is_ground_net_for_no_t(pcb_data: PCBData, net_id: int) -> bool:
+    net_obj = pcb_data.nets.get(net_id)
+    name = (net_obj.name if net_obj is not None else "") or ""
+    return bool(_NO_T_GROUND_NET_RE.match(name.strip()))
+
+
+def _block_same_net_segments_no_t(
+    obstacles: 'GridObstacleMap',
+    segments: List[Segment],
+    config: GridRouteConfig,
+    coord: GridCoord,
+    layer_names: List[str],
+    anchor_pts: List[Tuple[float, float]],
+) -> None:
+    """Block interior cells of this net's already-routed segments on a scoped
+    clone so later Phase-3 edges route pad-to-pad / via-to-pad without crossing
+    or grazing earlier tracks of the same net in free space. Cells within a
+    small clearance around pads/vias stay open so multiple legs can still leave
+    different sides of the same pad or via."""
+    if not segments:
+        return
+    from routing_utils import segment_blocked_cells_array
+    layer_map = build_layer_map(layer_names)
+    cells_by_layer: Dict[int, list] = {}
+    anchor_arr = np.array(anchor_pts, dtype=np.float64) if anchor_pts else None
+    for seg in segments:
+        li = layer_map.get(seg.layer)
+        if li is None:
+            continue
+        reserve_w = config.route_reserve_width(seg.layer)
+        seg_w = seg.width if getattr(seg, 'width', 0.0) > 0 else config.get_track_width(seg.layer)
+        radius_mm = seg_w * 0.5 + reserve_w * 0.5 + 0.02
+        arr = segment_blocked_cells_array(
+            seg.start_x, seg.start_y, seg.end_x, seg.end_y, radius_mm, coord.grid_step
+        )
+        if len(arr) == 0:
+            continue
+        if anchor_arr is not None and len(anchor_arr) > 0:
+            exempt_r_sq = (max(0.25, radius_mm + coord.grid_step)) ** 2
+            cx = arr[:, 0].astype(np.float64) * coord.grid_step
+            cy = arr[:, 1].astype(np.float64) * coord.grid_step
+            dx = cx[:, None] - anchor_arr[None, :, 0]
+            dy = cy[:, None] - anchor_arr[None, :, 1]
+            keep = np.min(dx * dx + dy * dy, axis=1) > exempt_r_sq
+            arr = arr[keep]
+            if len(arr) == 0:
+                continue
+        cells_by_layer.setdefault(li, []).append(arr)
+    for li, arrs in sorted(cells_by_layer.items()):
+        merged = np.concatenate(arrs) if len(arrs) > 1 else arrs[0]
+        rows = np.empty((len(merged), 3), dtype=np.int32)
+        rows[:, :2] = merged
+        rows[:, 2] = li
+        obstacles.add_blocked_cells_batch(np.ascontiguousarray(rows))
+
+
 def get_all_segment_tap_points(
     segments: List[Segment],
     coord: GridCoord,
     layer_names: List[str],
-    vias: List = None
+    vias: List = None,
+    no_t_junctions: Optional[bool] = None,
 ) -> List[Tuple[int, int, int, float, float]]:
     """
     Get all grid points along existing segments and vias as potential tap sources.
@@ -6721,9 +6784,15 @@ def get_all_segment_tap_points(
     Points are sampled at grid resolution along each segment; an axial or
     45-degree segment between grid points yields its cells' exact grid
     points (#1291).
+    When ``no_t_junctions`` is enabled (or ``KICAD_NO_T_JUNCTIONS=1``), only
+    open degree-1 segment endpoints (e.g. fanout stub tips) and vias are
+    returned so later edges never tap mid-segment or onto degree >= 2 corners.
     Vias are added on ALL layers (they connect all copper layers).
     Sorted by grid coordinates for deterministic iteration.
     """
+    if no_t_junctions is None:
+        no_t_junctions = bool(env_knobs.NO_T_JUNCTIONS)
+
     # Use dict keyed by (gx, gy, layer_idx) to deduplicate while keeping original coords
     tap_points = {}  # (gx, gy, layer_idx) -> (orig_x, orig_y)
     layer_map = build_layer_map(layer_names)
@@ -6741,44 +6810,62 @@ def get_all_segment_tap_points(
             return
         tap_points[key] = (x, y)
 
-    for seg in segments:
-        layer_idx = layer_map.get(seg.layer, 0)
+    if no_t_junctions:
+        ep_deg: Dict[Tuple[float, float, int], int] = {}
+        ep_orig: Dict[Tuple[float, float, int], Tuple[float, float]] = {}
+        for seg in segments:
+            layer_idx = layer_map.get(seg.layer, 0)
+            p0 = (round(seg.start_x, 3), round(seg.start_y, 3), layer_idx)
+            p1 = (round(seg.end_x, 3), round(seg.end_y, 3), layer_idx)
+            ep_deg[p0] = ep_deg.get(p0, 0) + 1
+            ep_orig.setdefault(p0, (seg.start_x, seg.start_y))
+            if p1 != p0:
+                ep_deg[p1] = ep_deg.get(p1, 0) + 1
+                ep_orig.setdefault(p1, (seg.end_x, seg.end_y))
+        for pkey, deg in ep_deg.items():
+            if deg == 1:
+                ox, oy = ep_orig[pkey]
+                gx, gy = coord.to_grid(ox, oy)
+                _offer((gx, gy, pkey[2]), ox, oy)
+    else:
+        for seg in segments:
+            layer_idx = layer_map.get(seg.layer, 0)
 
-        # Sample points along the segment at grid resolution
-        dx = seg.end_x - seg.start_x
-        dy = seg.end_y - seg.start_y
-        length = (dx*dx + dy*dy) ** 0.5
+            # Sample points along the segment at grid resolution
+            dx = seg.end_x - seg.start_x
+            dy = seg.end_y - seg.start_y
+            length = (dx*dx + dy*dy) ** 0.5
 
-        if length < 0.001:
-            # Point segment
-            gx, gy = coord.to_grid(seg.start_x, seg.start_y)
-            _offer((gx, gy, layer_idx), seg.start_x, seg.start_y)
-        else:
-            # #1291: an axial or 45-degree segment between grid points is
-            # sampled once per cell it crosses, each sample on its cell's grid
-            # point. The length-based count below spaced its samples off grid
-            # (every diagonal; an axial span whose float length fell just
-            # under a whole number of steps), and a route tapping one welded
-            # in through a 35-71 um T stub KiCad reports as track_dangling.
-            # Other copper (off grid, any angle) keeps that count unchanged.
-            g0 = coord.to_grid(seg.start_x, seg.start_y)
-            g1 = coord.to_grid(seg.end_x, seg.end_y)
-            gdx, gdy = g1[0] - g0[0], g1[1] - g0[1]
-            f0, f1 = coord.to_float(*g0), coord.to_float(*g1)
-            if ((gdx == 0 or gdy == 0 or abs(gdx) == abs(gdy))
-                    and abs(seg.start_x - f0[0]) <= 1e-6
-                    and abs(seg.start_y - f0[1]) <= 1e-6
-                    and abs(seg.end_x - f1[0]) <= 1e-6
-                    and abs(seg.end_y - f1[1]) <= 1e-6):
-                num_steps = max(1, abs(gdx), abs(gdy))
+            if length < 0.001:
+                # Point segment
+                gx, gy = coord.to_grid(seg.start_x, seg.start_y)
+                _offer((gx, gy, layer_idx), seg.start_x, seg.start_y)
             else:
-                num_steps = max(1, int(length / coord.grid_step))
-            for i in range(num_steps + 1):
-                t = i / num_steps
-                x = seg.start_x + t * dx
-                y = seg.start_y + t * dy
-                gx, gy = coord.to_grid(x, y)
-                _offer((gx, gy, layer_idx), x, y)
+                # #1291: an axial or 45-degree segment between grid points is
+                # sampled once per cell it crosses, each sample on its cell's grid
+                # point. The length-based count below spaced its samples off grid
+                # (every diagonal; an axial span whose float length fell just
+                # under a whole number of steps), and a route tapping one welded
+                # in through a 35-71 um T stub KiCad reports as track_dangling.
+                # Other copper (off grid, any angle) keeps that count unchanged.
+                g0 = coord.to_grid(seg.start_x, seg.start_y)
+                g1 = coord.to_grid(seg.end_x, seg.end_y)
+                gdx, gdy = g1[0] - g0[0], g1[1] - g0[1]
+                f0, f1 = coord.to_float(*g0), coord.to_float(*g1)
+                if ((gdx == 0 or gdy == 0 or abs(gdx) == abs(gdy))
+                        and abs(seg.start_x - f0[0]) <= 1e-6
+                        and abs(seg.start_y - f0[1]) <= 1e-6
+                        and abs(seg.end_x - f1[0]) <= 1e-6
+                        and abs(seg.end_y - f1[1]) <= 1e-6):
+                    num_steps = max(1, abs(gdx), abs(gdy))
+                else:
+                    num_steps = max(1, int(length / coord.grid_step))
+                for i in range(num_steps + 1):
+                    t = i / num_steps
+                    x = seg.start_x + t * dx
+                    y = seg.start_y + t * dy
+                    gx, gy = coord.to_grid(x, y)
+                    _offer((gx, gy, layer_idx), x, y)
 
     # Add vias on ALL layers (vias connect all copper layers)
     if vias:
@@ -6913,20 +7000,23 @@ def route_multipoint_taps(
     result = None
     # Net-filtered keep-outs binding this net, removed on every exit.
     from net_keepouts import stamp as _nk_stamp, config_for_nets
+    _no_t = bool(env_knobs.NO_T_JUNCTIONS) and not _is_ground_net_for_no_t(pcb_data, net_id)
+    _use_clone = _no_t or free_vias is None
     try:
         with _nk_stamp(obstacles, pcb_data, (net_id,), config):
             # The scoped copy is taken AFTER the lift and the keep-outs: the
             # #977 lift registry is keyed by map, so a copy taken first would
             # be lifted a second time.
-            work = obstacles if free_vias is not None else obstacles.clone()
+            work = obstacles.clone() if _use_clone else obstacles
             result = _route_multipoint_taps_impl(
                 pcb_data, net_id, config_for_nets(pcb_data, (net_id,), config),
                 work, main_result,
-                global_offset, global_total, global_failed, ring_cells, ring_rungs)
+                global_offset, global_total, global_failed, ring_cells, ring_rungs,
+                no_t_junctions=_no_t)
             return result
     finally:
         release_own_pad_lift(obstacles, net_id, _oplift)
-        if ring_cells and free_vias is not None:   # in place (a copy took its rings with it)
+        if ring_cells and not _use_clone:   # in place (a copy took its rings with it)
             _rc = np.array(ring_cells, dtype=np.int32)
             obstacles.remove_blocked_vias_batch(_rc)
             for _r in ring_rungs:   # the same rungs the rings were stamped into
@@ -6971,7 +7061,8 @@ def _route_multipoint_taps_impl(
     global_total: int = 0,
     global_failed: int = 0,
     _ring_cells: list = None,
-    _ring_rungs: tuple = ()
+    _ring_rungs: tuple = (),
+    no_t_junctions: bool = False,
 ) -> Optional[dict]:
     """
     Route the remaining MST edges for a multi-point net.
@@ -7090,7 +7181,8 @@ def _route_multipoint_taps_impl(
     for _cid, _segs in _p3_segs_by_comp.items():
         _pts = _clear_launch_rows(
             get_all_segment_tap_points(_segs, coord, layer_names,
-                                       vias=_p3_vias_by_comp.get(_cid, [])),
+                                       vias=_p3_vias_by_comp.get(_cid, []),
+                                       no_t_junctions=no_t_junctions),
             obstacles, coord, pcb_data, net_id)
         # Keyed by cell, valued by the OWNER float point (Phase 3's
         # tap_point_map / end-weld contract: weld to the owner of the cell
@@ -7153,6 +7245,22 @@ def _route_multipoint_taps_impl(
     # Per-layer fractional track margins (#156): exact extra half-width over
     # the stamps' reserve, no ceil, no +1 (see track_margins_for_net).
     track_margin = config.track_margins_for_net(net_id)
+
+    def _no_t_anchor_pts() -> List[Tuple[float, float]]:
+        pts = [(p[3], p[4]) for p in pad_info]
+        for _v in pcb_data.vias:
+            if _v.net_id == net_id:
+                pts.append((_v.x, _v.y))
+        for _v in all_vias:
+            pts.append((_v.x, _v.y))
+        return pts
+
+    if no_t_junctions:
+        _block_same_net_segments_no_t(
+            obstacles,
+            [_s for _s in all_segments if id(_s) not in _pour_taps],
+            config, coord, layer_names, _no_t_anchor_pts(),
+        )
 
     total_iterations = 0
 
@@ -7245,7 +7353,8 @@ def _route_multipoint_taps_impl(
             get_all_segment_tap_points(
                 [_s for _s in all_segments if id(_s) not in _pour_taps],
                 coord, layer_names,
-                vias=[_v for _v in all_vias if id(_v) not in _pour_taps]),
+                vias=[_v for _v in all_vias if id(_v) not in _pour_taps],
+                no_t_junctions=no_t_junctions),
             obstacles, coord, pcb_data, net_id)
 
         # Always include the designated source pad position as a potential source
@@ -7263,21 +7372,31 @@ def _route_multipoint_taps_impl(
             sources = []
             tap_point_map = {}
 
-        # Add source pad position as a valid source (on all layers for
-        # through-hole pads and pads with a same-net via at their center)
-        if _pad_all_layer_reach(pcb_data, src_pad_obj):
-            # Reaches any copper layer
-            for layer_idx in range(len(layer_names)):
-                key = (src_gx, src_gy, layer_idx)
+        # Add source pad position (and in no_t_junctions mode, every routed pad
+        # so multi-pad nets can cleanly daisy-chain or branch at any routed pad)
+        _src_pad_indices = (
+            [i for i in range(len(pad_info))
+             if i in routed_indices or pad_components.get(i, i) in routed_components]
+            if no_t_junctions else [src_idx]
+        )
+        if src_idx not in _src_pad_indices:
+            _src_pad_indices.append(src_idx)
+        for _pidx in _src_pad_indices:
+            _rp = pad_info[_pidx]
+            _rx, _ry = _rp[3], _rp[4]
+            _rgx, _rgy = coord.to_grid(_rx, _ry)
+            _rp_obj = _rp[5]
+            if _pad_all_layer_reach(pcb_data, _rp_obj):
+                for layer_idx in range(len(layer_names)):
+                    key = (_rgx, _rgy, layer_idx)
+                    if key not in tap_point_map:
+                        sources.append(key)
+                        tap_point_map[key] = (_rx, _ry, layer_names[layer_idx])
+            else:
+                key = (_rgx, _rgy, _rp[2])
                 if key not in tap_point_map:
                     sources.append(key)
-                    tap_point_map[key] = (src_x, src_y, layer_names[layer_idx])
-        else:
-            # SMD pad - use specific layer from pad_info
-            key = (src_gx, src_gy, src_pad[2])
-            if key not in tap_point_map:
-                sources.append(key)
-                tap_point_map[key] = (src_x, src_y, layer_names[src_pad[2]])
+                    tap_point_map[key] = (_rx, _ry, layer_names[_rp[2]])
 
         # #545 F1: every cell of every ROUTED component's existing island is
         # a legal launch (its stubs, trunks, vias on all layers), exactly
@@ -7607,8 +7726,12 @@ def _route_multipoint_taps_impl(
             through_hole_positions.add(coord.to_grid(_v.x, _v.y))
             _register_inprogress_via(_v)
 
-        # Note: We don't add segments as obstacles since they're the same net
-        # and future tap routes can overlap with our own traces
+        if no_t_junctions and segments:
+            _block_same_net_segments_no_t(
+                obstacles, segments, config, coord, layer_names, _no_t_anchor_pts()
+            )
+        # Note: When no_t_junctions is False, we don't add segments as obstacles
+        # since they're the same net and future tap routes can overlap with our own traces
 
         # Mark target pad as routed and its component as routed
         routed_indices.add(tgt_idx)

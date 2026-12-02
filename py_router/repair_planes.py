@@ -1924,7 +1924,7 @@ def _repair_planes_all(
                 # updated incrementally as taps commit. Tap targets not in the
                 # MAIN plane component are rejected, so two pads can no longer
                 # strap to each other's floating island and both report success.
-                plane_oracle = PlaneComponentOracle(pcb_data, net_id)
+                plane_oracle = PlaneComponentOracle(pcb_data, net_id, plane_layer=primary_layer)
                 if plane_oracle.n_floating_items:
                     print(f"    (plane oracle: {plane_oracle.n_floating_items} "
                           f"floating same-net item(s) excluded as tap targets)")
@@ -3246,7 +3246,10 @@ def _repair_planes_all(
             # Fresh T6 oracle for the same reason (copper changed since the
             # repair pass): forces the last-resort via into a MAIN zone outline
             # and keeps the #373 track fallback off floating same-net copper.
-            sweep_oracle = PlaneComponentOracle(pcb_data, net_id)
+            sweep_oracle = PlaneComponentOracle(
+                pcb_data, net_id,
+                plane_layer=next(iter(sorted(net_zone_layers)), None),
+            )
             reported = False
             # Custody baseline (#494): the pad's floating-entry count from
             # the most recent authoritative verdict, advanced as repairs

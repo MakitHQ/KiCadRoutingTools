@@ -58,6 +58,18 @@ def _seg_key(seg) -> Tuple:
     return (a, b, seg.layer) if a <= b else (b, a, seg.layer)
 
 
+def _poly_area_mm2(poly) -> float:
+    if not poly or len(poly) < 3:
+        return 0.0
+    twice = 0.0
+    n = len(poly)
+    for i in range(n):
+        x1, y1 = poly[i]
+        x2, y2 = poly[(i + 1) % n]
+        twice += x1 * y2 - x2 * y1
+    return abs(twice) * 0.5
+
+
 class PlaneComponentOracle:
     """Connected components of ONE plane net's copper, main component known.
 
@@ -65,9 +77,10 @@ class PlaneComponentOracle:
     pad count then insertion order; no randomness, no set-iteration decisions.
     """
 
-    def __init__(self, pcb_data, net_id: int):
+    def __init__(self, pcb_data, net_id: int, plane_layer: Optional[str] = None):
         self.pcb_data = pcb_data
         self.net_id = net_id
+        self.plane_layer = plane_layer
         self.rebuild()
 
     # ------------------------------------------------------------------ build
@@ -114,15 +127,25 @@ class PlaneComponentOracle:
         for pad_idx in sorted(pad_repr):
             pad_count[uf.find(pad_repr[pad_idx])] += 1
 
-        # Main root: among zone-credited components, the one with most pads
-        # (a floating zone fragment loses to the real plane); if no zone has
-        # any credited point, fall back to the most-pad component. Ties break
-        # by first occurrence in zone/pad order -- deterministic.
+        # Main root: among zone-credited components, prefer one that holds pads,
+        # sits on the target plane layer / an inner plane layer (rather than a
+        # tiny outer-layer pad-bridge copperArea), covers a real plane area
+        # (>= 25 mm^2), and then holds the most pads and largest zone area.
         zone_roots: List[int] = []
+        root_has_target: Dict[int, bool] = defaultdict(bool)
+        root_has_inner: Dict[int, bool] = defaultdict(bool)
+        root_zone_area: Dict[int, float] = defaultdict(float)
         for zone_idx in sorted(zone_repr):
             r = uf.find(zone_repr[zone_idx])
             if r not in zone_roots:
                 zone_roots.append(r)
+            z = zones[zone_idx]
+            z_layer = getattr(z, 'layer', None)
+            if self.plane_layer and z_layer == self.plane_layer:
+                root_has_target[r] = True
+            if z_layer and z_layer not in ('F.Cu', 'B.Cu'):
+                root_has_inner[r] = True
+            root_zone_area[r] += _poly_area_mm2(getattr(z, 'polygon', None))
         candidates = zone_roots
         if not candidates:
             seen: List[int] = []
@@ -136,7 +159,17 @@ class PlaneComponentOracle:
             # main; taps must place fresh vias (zone outlines stay unfiltered
             # via main_zone_polygons() returning empty -> caller falls back).
             return
-        main_root = max(candidates, key=lambda r: pad_count.get(r, 0))
+        main_root = max(
+            candidates,
+            key=lambda r: (
+                1 if pad_count.get(r, 0) > 0 else 0,
+                1 if root_has_target.get(r, False) else 0,
+                1 if root_has_inner.get(r, False) else 0,
+                1 if root_zone_area.get(r, 0.0) >= 25.0 else 0,
+                pad_count.get(r, 0),
+                round(root_zone_area.get(r, 0.0), 1),
+            ),
+        )
 
         for via_idx in sorted(via_repr):
             if uf.find(via_repr[via_idx]) == main_root:

@@ -125,6 +125,10 @@ def refresh() -> None:
 
     # --- opt-in experiments (env turns ON) ----------------------------------
     g['COLLINEAR_VIAS'] = _opt_in('KICAD_COLLINEAR_VIAS')  # #487: on-axis vias
+    # Disallow mid-trace T-junctions on multipoint non-ground nets: route edges
+    # pad-to-pad / via-to-pad (plus open degree-1 fanout stub tips) and keep
+    # same-net track interiors blocked on a scoped clone during Phase 3.
+    g['NO_T_JUNCTIONS'] = _opt_in('KICAD_NO_T_JUNCTIONS')
     # Proximity composition: SUM across sources (per-net / per-category,
     # deduped max WITHIN each source) instead of a flat per-cell max. Adds a
     # density gradient (10 stubs price higher than 1) at the cost of steeper
