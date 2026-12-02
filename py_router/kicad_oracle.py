@@ -3260,6 +3260,11 @@ def oracle_reconnect(board_file: str, net_names, config,
                 _pw_cfg = power_layer_config(config, config, net_id)
             except Exception:
                 _pw_cfg = config
+            try:
+                from net_keepouts import config_for_nets as _nk_config_for_nets
+                _pw_cfg = _nk_config_for_nets(pcb_data, (net_id,), _pw_cfg)
+            except Exception:
+                pass
             result = None
             used_via_size, used_via_drill = config.via_size, config.via_drill
             # Via-size ladder: a 0.5 via has nowhere to drop in a QFN pocket

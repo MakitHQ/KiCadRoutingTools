@@ -2656,6 +2656,26 @@ def route_disconnected_regions(
     routing_layers = [l for l, _ in sorted(layer_map.items(),
                                            key=lambda kv: kv[1])]
 
+    # Enforce per-net .kicad_dru `(constraint disallow track)` layer bans
+    # (net_keepouts.block intentionally skips layer_ban entries, expecting
+    # callers to mark banned layers forbidden in config.layer_costs).
+    from net_keepouts import (banned_layers as _nk_banned_layers,
+                              config_for_nets as _nk_config_for_nets)
+    config = _nk_config_for_nets(pcb_data, (net_id,), config)
+    _banned = _nk_banned_layers(pcb_data, (net_id,))
+    if _banned and any(l in _banned and l not in (config.layers or ())
+                       for l in routing_layers):
+        from dataclasses import replace as _dc_replace
+        from routing_constants import FORBIDDEN_LAYER_COST
+        _raw_costs = config.layer_costs_for(routing_layers)
+        config = _dc_replace(
+            config,
+            layers=list(routing_layers),
+            layer_costs=[FORBIDDEN_LAYER_COST if (l in _banned or c < 0)
+                         else c / 1000.0
+                         for l, c in zip(routing_layers, _raw_costs)],
+        )
+
     # Build list of existing vias and through-hole pads from this net (can be
     # reused as layer transitions). pad_is_plated_through, not "'*.Cu' in
     # layers": explicit-layer THT pads were missed (their barrels are legal
@@ -3987,6 +4007,8 @@ def route_plane_connection_wide(
     # a via -- or (x, y, layer_name) for an explicit layer (the kicad-oracle
     # reconnect feeds endpoints on arbitrary layers).
     layer_name_to_idx = {name: i for i, name in enumerate(routing_layers)}
+    layer_costs = config.layer_costs_for(routing_layers)
+    forbidden_layer_idxs = {i for i, c in enumerate(layer_costs) if c < 0}
 
     def _stamp(points, out):
         for pt in points:
@@ -4002,8 +4024,10 @@ def route_plane_connection_wide(
             sx, sy = pt
             gx, gy = coord.to_grid(sx, sy)
             if is_at_via(sx, sy):
-                # Via connects all layers - set on all layers
+                # Via connects all layers - set on all non-forbidden layers
                 for layer_idx in range(n_layers):
+                    if layer_idx in forbidden_layer_idxs:
+                        continue
                     obstacles.add_source_target_cell(gx, gy, layer_idx)
                     out.append((gx, gy, layer_idx))
             else:
@@ -4024,7 +4048,7 @@ def route_plane_connection_wide(
             turn_cost=config.turn_cost,
             via_proximity_cost=0,
             # One cost per routing_layers index, by NAME (#1185).
-            layer_costs=config.layer_costs_for(routing_layers),
+            layer_costs=layer_costs,
             proximity_heuristic_cost=config.get_proximity_heuristic_cost()
         )
 

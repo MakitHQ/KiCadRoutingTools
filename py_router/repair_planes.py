@@ -90,7 +90,8 @@ LAST_NET_CLEARANCES_BY_NAME: Dict[str, float] = {}
 LAST_NET_WIDTHS_BY_NAME: Dict[str, dict] = {}
 
 
-def plane_tap_launch_layers(pad, zone_layers, routing_layers) -> List[str]:
+def plane_tap_launch_layers(pad, zone_layers, routing_layers,
+                            banned: Optional[Set[str]] = None) -> List[str]:
     """Copper layers a last-resort plane tap may launch from, in
     deterministic routing-layer order (#494).
 
@@ -100,6 +101,8 @@ def plane_tap_launch_layers(pad, zone_layers, routing_layers) -> List[str]:
       has to reach lives; fall back to all routing layers when the net's
       zones are not on a routing layer.
     - Otherwise (SMD): its own concrete copper layers.
+    - Layers in `banned` (per-net .kicad_dru `disallow track` rules) are
+      excluded from all launch candidates.
 
     The old form resolved ONE layer with a concrete-layer filter
     (``endswith('.Cu') and not startswith('*')``), so a '*.Cu' through-hole
@@ -108,11 +111,12 @@ def plane_tap_launch_layers(pad, zone_layers, routing_layers) -> List[str]:
     """
     if getattr(pad, 'pad_type', '') == 'np_thru_hole':
         return []
+    allowed = [l for l in routing_layers if not banned or l not in banned]
     layers = getattr(pad, 'layers', None) or []
     if '*.Cu' in layers or pad_is_plated_through(pad):
-        return [l for l in routing_layers if l in (zone_layers or ())] \
-            or list(routing_layers)
-    return [l for l in routing_layers if l in layers]
+        return [l for l in allowed if l in (zone_layers or ())] \
+            or list(allowed)
+    return [l for l in allowed if l in layers]
 
 
 def pad_floating_entries(disconnected_pads, pad) -> int:
@@ -1361,10 +1365,15 @@ def _repair_planes_all(
     # Net-filtered keep-outs bind repair copper too: the base map blocks them
     # (build_base_obstacles) and the pad taps check them. An in-run finalize
     # takes the parent's list, for the same reason as the layer map above.
-    from net_keepouts import attach as _nk_attach
+    from net_keepouts import (attach as _nk_attach,
+                              banned_layers as _nk_banned_layers,
+                              config_for_nets as _nk_config_for_nets)
     _nk_parent = (route_knobs or {}).get('net_keepouts')
     _nk_attach(pcb_data, _nk_parent if _nk_parent is not None
                else getattr(getattr(config, 'rules', None), 'net_keepouts', None))
+    if getattr(pcb_data, '_net_keepouts', None):
+        route_knobs = dict(route_knobs or {})
+        route_knobs.setdefault('net_keepouts', list(pcb_data._net_keepouts))
     # #1135: and the track-to-track rules, as route.py installs them -- a
     # region join or a pad tap is a track like any other, and a board's
     # `A.Type == 'track' && B.Type == 'track'` rule binds it too (raise-only
@@ -1887,6 +1896,10 @@ def _repair_planes_all(
             print(f"  region joins {_jmin:g}-{_jmax:g} mm, last-resort "
                   f"{_jnarrow:g} mm (--escalation policy)")
 
+        # Enforce per-net .kicad_dru `(constraint disallow track)` layer bans
+        # for this net's taps and region joins (matching route.py/route_diff.py).
+        net_config = _nk_config_for_nets(pcb_data, (net_id,), config)
+
         # Per-pad repair pass (issue #99): reconnect pads route_planes could
         # not via down to the plane. Runs before island repair so the new
         # vias participate in the region connectivity analysis.
@@ -1900,7 +1913,7 @@ def _repair_planes_all(
             else:
                 print(f"  Pad repair: {len(unconnected)} pad(s) with no connection to the {net_name} plane:")
                 tap_config = replace(
-                    config,
+                    net_config,
                     layers=routing_layers,
                     hole_to_hole_clearance=hole_to_hole_clearance
                 )
@@ -1988,7 +2001,7 @@ def _repair_planes_all(
                         # Rip the signal net(s) blocking this pad's trace and retry
                         # (the ripped nets are re-routed after the repair pass).
                         rr = _tap_pad_with_ripup(
-                            pad, pad_layer, net_id, pcb_data, tap_config, config,
+                            pad, pad_layer, net_id, pcb_data, tap_config, net_config,
                             max_search_radius, via_size, via_drill, max_rip_nets,
                             plane_net_ids, result, ripped_net_ids, verbose,
                             distant_trace_radius=distant_radius,
@@ -2081,7 +2094,7 @@ def _repair_planes_all(
             exclude_net_ids={net_id},
             routing_layers=routing_layers,
             pcb_data=pcb_data,
-            config=config,
+            config=net_config,
             # Base keep-outs use the min connection width; the widen step then
             # passes the extra half-width to the router, which now does an exact
             # swept-capsule clearance check (issues #156/#173), so a wide (e.g.
@@ -2095,7 +2108,7 @@ def _repair_planes_all(
             # #517 arm 2: region-join straps were the second-largest occupier
             # of refused-restore corridors (140 items in the arm-1 histogram);
             # steer them away from every corridor vacated so far.
-            corridor_ghosts.merge_into_routing_map(base_obstacles, config,
+            corridor_ghosts.merge_into_routing_map(base_obstacles, net_config,
                                                    layer_map)
 
         _round2_ctx[net_id] = {
@@ -2111,7 +2124,7 @@ def _repair_planes_all(
             plane_layer=primary_layer,
             zone_bounds=zone_bounds,
             pcb_data=pcb_data,
-            config=config,
+            config=net_config,
             base_obstacles=base_obstacles,
             layer_map=layer_map,
             zone_clearance=max_zone_clearance,
@@ -2194,7 +2207,7 @@ def _repair_planes_all(
                 plane_layer=_flayer,
                 zone_bounds=zone_bounds,
                 pcb_data=pcb_data,
-                config=config,
+                config=net_config,
                 base_obstacles=base_obstacles,
                 layer_map=layer_map,
                 zone_clearance=max_zone_clearance,
@@ -2783,11 +2796,12 @@ def _repair_planes_all(
             print(f"\n[{_ctx['net_name']}] fill re-pinched by the ripped-net "
                   f"reconnect -- re-running the region join:")
             _rmin, _rmax, _rnarrow = _ctx['join_widths']
+            _r2_cfg = _nk_config_for_nets(pcb_data, (_nid,), config)
             _b2, _lm2 = build_base_obstacles(
                 exclude_net_ids={_nid},
                 routing_layers=routing_layers,
                 pcb_data=pcb_data,
-                config=config,
+                config=_r2_cfg,
                 track_width=_rmin,
                 track_via_clearance=track_via_clearance,
                 hole_to_hole_clearance=hole_to_hole_clearance)
@@ -2797,7 +2811,7 @@ def _repair_planes_all(
                 plane_layer=_ctx['primary_layer'],
                 zone_bounds=_ctx['zone_bounds'],
                 pcb_data=pcb_data,
-                config=config,
+                config=_r2_cfg,
                 base_obstacles=_b2,
                 layer_map=_lm2,
                 zone_clearance=_ctx['max_zone_clearance'],
@@ -3199,18 +3213,22 @@ def _repair_planes_all(
             # KICAD_NO_SWEEP_PLATED=1 restores the old single-concrete-layer
             # resolution + plated skip, for one-env-var A/B on identical code.
             _no_plated = env_knobs.NO_SWEEP_PLATED
+            _sw_banned = _nk_banned_layers(pcb_data, (net_id,))
+            _sw_cfg = _nk_config_for_nets(pcb_data, (net_id,), config)
             pad_by_key = {}
             for p in net_pads:
                 if _no_plated:
                     pl = next((l for l in p.layers
                                if l.endswith('.Cu')
-                               and not l.startswith('*')), None)
+                               and not l.startswith('*')
+                               and l not in _sw_banned), None)
                     cands = [pl] if (pl and not pad_is_plated_through(p)
                                      and getattr(p, 'pad_type', '')
                                      != 'np_thru_hole') else []
                 else:
                     cands = plane_tap_launch_layers(p, net_zone_layers,
-                                                    routing_layers)
+                                                    routing_layers,
+                                                    banned=_sw_banned)
                 pad_by_key[(round(p.global_x, 3), round(p.global_y, 3),
                             p.component_ref)] = (p, cands)
             # Relax the board-edge clearance for this forced last-resort tap: the
@@ -3218,7 +3236,7 @@ def _repair_planes_all(
             # is no closer to the edge than the pad itself (the fab accepts that),
             # and an edge pad would otherwise be unconnectable -- which is what made
             # the normal tap fall back to a bogus reuse in the first place.
-            tap_config = replace(config, layers=routing_layers,
+            tap_config = replace(_sw_cfg, layers=routing_layers,
                                  hole_to_hole_clearance=hole_to_hole_clearance,
                                  board_edge_clearance=0.0)
             # Cross-pad via-map reuse for this net's forced-via sweep (#263). A
