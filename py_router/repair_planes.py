@@ -3695,7 +3695,7 @@ def _repair_planes_all(
                 SimpleNamespace(clearance=clearance, grid_step=grid_step,
                                 board_edge_clearance=_reconnect_edge()),
                 label='Plane ', phantom=False, via_nudge=False, neck=False,
-                microshift_max_shift=grid_step,
+                smooth=True, microshift_max_shift=grid_step,
                 # 13 passes that reported nothing: the status bar sat on the
                 # previous phase's label for the whole cleanup.
                 progress_callback=progress_callback)

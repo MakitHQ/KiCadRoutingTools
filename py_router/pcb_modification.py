@@ -1376,12 +1376,18 @@ def snap_stub_gaps(results, pcb_data: PCBData, scope_net_ids, config,
                         tp, g = _nearest_pad_point(px, py, pad)
                         if best is None or g < best[0]:
                             best = (g, tp)
-                    # nearest same-net via (vias span layers): land just inside it
+                    # nearest same-net via (vias span layers): land just inside it.
+                    # An endpoint already at/inside a non-sense via (dc == 0 was
+                    # previously skipped, letting a fanout-via endpoint snap back
+                    # onto its own trace/pad) is already connected.
                     for v in net_vias:
                         dc = math.hypot(px - v.x, py - v.y)
                         r = getattr(v, 'size', 0.0) / 2
-                        if dc < 1e-9 or _sense_copper(v):
+                        if _sense_copper(v):
                             continue
+                        if dc <= max(0.9 * r, 1e-4):
+                            best = (0.0, (px, py))
+                            break
                         ux, uy = (v.x - px) / dc, (v.y - py) / dc
                         tp = (px + ux * max(0.0, dc - 0.9 * r), py + uy * max(0.0, dc - 0.9 * r))
                         g = math.hypot(px - tp[0], py - tp[1])
@@ -1592,7 +1598,7 @@ def compute_plane_copper_cleanup(pcb, plane_net_names, clearance: float,
     _outcome = run_post_route_cleanup(
         plane_results, pcb, scope, _cfg,
         label='Plane ', phantom=False, via_nudge=False, neck=False,
-        microshift_max_shift=grid_step,
+        smooth=True, microshift_max_shift=grid_step,
         progress_callback=progress_callback)
     return PlaneCleanupDelta(
         connectors=[s for r in plane_results for s in (r.get('new_segments') or [])],

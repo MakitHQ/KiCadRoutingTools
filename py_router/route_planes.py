@@ -45,6 +45,8 @@ from kicad_writer import (generate_zone_sexpr, generate_gr_line_sexpr,
                           zone_overlap_priorities)
 from routing_config import GridRouteConfig, GridCoord
 from routing_utils import point_in_pad_rect, pad_rect_halfspan
+from geometry_utils import simplify_path
+from obstacle_map import check_line_clearance
 from route import _dump_engine_config
 from connectivity import compute_mst_segments
 
@@ -496,55 +498,112 @@ def _audit_plane_via_map(obstacles, pcb_data, config, net_id,
         print(f"  [OBSTACLE AUDIT route_planes] skipped ({e})")
 
 
-def _path_to_segments(path, via_pos, pad, pad_layer, net_id, config, coord):
+def _turn_angle_deg(a: Tuple[float, float], b: Tuple[float, float],
+                    c: Tuple[float, float]) -> float:
+    """Interior angle in degrees at vertex ``b`` between rays ``b->a`` and ``b->c``."""
+    v1x, v1y = a[0] - b[0], a[1] - b[1]
+    v2x, v2y = c[0] - b[0], c[1] - b[1]
+    l1, l2 = math.hypot(v1x, v1y), math.hypot(v2x, v2y)
+    if l1 < 1e-9 or l2 < 1e-9:
+        return 180.0
+    cos_a = max(-1.0, min(1.0, (v1x * v2x + v1y * v2y) / (l1 * l2)))
+    return math.degrees(math.acos(cos_a))
+
+
+def _project_onto_segment(p: Tuple[float, float], a: Tuple[float, float],
+                          b: Tuple[float, float]) -> Tuple[float, float]:
+    """Closest point on segment [a, b] to ``p``."""
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    l2 = dx * dx + dy * dy
+    if l2 < 1e-12:
+        return a
+    t = max(0.0, min(1.0, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l2))
+    return (a[0] + t * dx, a[1] + t * dy)
+
+
+def _path_to_segments(path, via_pos, pad, pad_layer, net_id, config, coord,
+                      routing_obstacles=None):
     """Convert an A* grid path (oriented via->pad) into trace segment dicts.
 
     Shared by route_via_to_pad (single source) and route_multi_source_to_pad
-    (#259): both build the trace directly from the A* path, adding connecting
-    stubs from the exact via float position to the first grid point and from the
-    last grid point to the pad centre. `path` must run from the via/source end to
-    the pad end.
+    (#259): simplifies collinear A* grid steps via ``simplify_path`` and avoids
+    acute off-grid foldbacks between ``via_pos``/pad center and the first/last
+    quantized grid cells. ``path`` must run from the via/source end to the pad
+    end.
     """
+    if not path:
+        return _bound_tap_neck([], net_id, pad_layer, config)
+
+    grid_pts = []
+    for pt in path:
+        if not grid_pts or (pt[0], pt[1]) != (grid_pts[-1][0], grid_pts[-1][1]):
+            grid_pts.append(pt)
+
+    pad_pos = (pad.global_x, pad.global_y)
+
+    def _clear(p, q):
+        return (routing_obstacles is None
+                or check_line_clearance(routing_obstacles, p[0], p[1], q[0], q[1], 0, config))
+
+    def _far(p, q):
+        return abs(p[0] - q[0]) > 0.001 or abs(p[1] - q[1]) > 0.001
+
+    # Collapse 1-cell quantized terminal jogs that fold acutely (<85 deg) back
+    # from the off-grid via_pos or pad center before simplify_path merges the
+    # remaining collinear run.
+    while len(grid_pts) >= 2:
+        p0 = coord.to_float(grid_pts[0][0], grid_pts[0][1])
+        p1 = coord.to_float(grid_pts[1][0], grid_pts[1][1])
+        if _far(via_pos, p0) and _turn_angle_deg(via_pos, p0, p1) < 85.0 and _clear(via_pos, p1):
+            grid_pts.pop(0)
+        else:
+            break
+
+    while len(grid_pts) >= 2:
+        p_last = coord.to_float(grid_pts[-1][0], grid_pts[-1][1])
+        p_prev = coord.to_float(grid_pts[-2][0], grid_pts[-2][1])
+        if _far(pad_pos, p_last) and _turn_angle_deg(p_prev, p_last, pad_pos) < 85.0 and _clear(p_prev, pad_pos):
+            grid_pts.pop()
+        else:
+            break
+
+    simplified = simplify_path(grid_pts)
+    pts = [coord.to_float(gx, gy) for gx, gy, _ in simplified]
+
+    added_via_start = _far(via_pos, pts[0])
+    added_pad_end = _far(pad_pos, pts[-1])
+    poly = []
+    if added_via_start:
+        poly.append(via_pos)
+    poly.extend(pts)
+    if added_pad_end:
+        poly.append(pad_pos)
+
+    if len(poly) == 3 and _turn_angle_deg(poly[0], poly[1], poly[2]) < 85.0 and _clear(poly[0], poly[2]):
+        poly = [poly[0], poly[2]]
+    elif len(pts) >= 2:
+        # Fallback if direct clearance failed: clamp the terminal bend onto its
+        # adjacent grid segment's orthogonal foot so 0-deg overshoots vanish and
+        # any remaining terminal bend meets at >=90 deg.
+        if added_via_start and len(poly) >= 3 and _turn_angle_deg(poly[0], poly[1], poly[2]) < 85.0:
+            poly[1] = _project_onto_segment(poly[0], poly[1], poly[2])
+        if added_pad_end and len(poly) >= 3 and _turn_angle_deg(poly[-3], poly[-2], poly[-1]) < 85.0:
+            poly[-2] = _project_onto_segment(poly[-1], poly[-2], poly[-3])
+
+    deduped = []
+    for p in poly:
+        if not deduped or _far(deduped[-1], p):
+            deduped.append(p)
+        elif p is poly[-1]:
+            deduped[-1] = p
+
     segments = []
-
-    # Add connecting segment from via to first path point
-    if path:
-        first_gx, first_gy, _ = path[0]
-        first_x, first_y = coord.to_float(first_gx, first_gy)
-        if abs(via_pos[0] - first_x) > 0.001 or abs(via_pos[1] - first_y) > 0.001:
+    for i in range(len(deduped) - 1):
+        p1, p2 = deduped[i], deduped[i + 1]
+        if p1 != p2:
             segments.append({
-                'start': via_pos,
-                'end': (first_x, first_y),
-                'width': config.track_width,
-                'layer': pad_layer,
-                'net_id': net_id
-            })
-
-    # Convert path points to segments
-    for i in range(len(path) - 1):
-        gx1, gy1, _ = path[i]
-        gx2, gy2, _ = path[i + 1]
-
-        x1, y1 = coord.to_float(gx1, gy1)
-        x2, y2 = coord.to_float(gx2, gy2)
-
-        if (x1, y1) != (x2, y2):
-            segments.append({
-                'start': (x1, y1),
-                'end': (x2, y2),
-                'width': config.track_width,
-                'layer': pad_layer,
-                'net_id': net_id
-            })
-
-    # Add connecting segment from last path point to pad center
-    if path:
-        last_gx, last_gy, _ = path[-1]
-        last_x, last_y = coord.to_float(last_gx, last_gy)
-        if abs(pad.global_x - last_x) > 0.001 or abs(pad.global_y - last_y) > 0.001:
-            segments.append({
-                'start': (last_x, last_y),
-                'end': (pad.global_x, pad.global_y),
+                'start': p1,
+                'end': p2,
                 'width': config.track_width,
                 'layer': pad_layer,
                 'net_id': net_id
@@ -692,11 +751,11 @@ def route_via_to_pad(
             return RouteResult(segments=None, blocked_cells=blocked_cells, success=False)
         return None  # Routing failed
 
-    # Clear source_target_cells for next route
+    # Convert path to segments while source/target overrides are still active
+    # so terminal foldback clearance checks honor the via and pad sites.
+    segments = _path_to_segments(path, via_pos, pad, pad_layer, net_id, config, coord,
+                                 routing_obstacles=routing_obstacles)
     routing_obstacles.clear_source_target_cells()
-
-    # Convert path to segments
-    segments = _path_to_segments(path, via_pos, pad, pad_layer, net_id, config, coord)
     if segments is None:
         if return_blocked_cells:
             return RouteResult(segments=None, blocked_cells=[], success=False)
@@ -787,9 +846,9 @@ def route_multi_source_to_pad(
         None,   # end_direction
         0       # direction_steps
     )
-    routing_obstacles.clear_source_target_cells()
 
     if path is None:
+        routing_obstacles.clear_source_target_cells()
         if verbose:
             print(f"    DEBUG: multi-source A* ({len(source_cells)} cand) failed "
                   f"after {iterations} iterations", end=" ")
@@ -807,7 +866,9 @@ def route_multi_source_to_pad(
     if verbose and len(source_cells) > 1:
         print(f"[multi-source {len(source_cells)} cand, {iterations}it]", end=" ")
 
-    segments = _path_to_segments(path, via_pos, pad, pad_layer, net_id, config, coord)
+    segments = _path_to_segments(path, via_pos, pad, pad_layer, net_id, config, coord,
+                                 routing_obstacles=routing_obstacles)
+    routing_obstacles.clear_source_target_cells()
     if segments is None:
         if return_blocked_cells:
             return RouteResult(segments=None, blocked_cells=[], success=False), None
