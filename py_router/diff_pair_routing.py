@@ -3406,10 +3406,11 @@ def _pn_tracks_cross_full(new_segments, pcb_data, p_net_id, n_net_id,
     return False
 
 
-# Tolerance fraction matching check_drc's default --clearance-margin, so a graze
-# reject here is consistent with the DRC checker (won't false-reject a route that
-# DRC passes, won't pass one DRC would flag). See issue #165.
+# Tolerance fraction kept for diff_pair_multipoint's via checks;
+# _connector_grazes_foreign_copper uses KiCad's exact 500 nm epsilon
+# (_VIA_LANDING_TOL) so hairline sub-clearance grazes cannot slip through.
 _DRC_CLEARANCE_MARGIN = 0.05
+_VIA_LANDING_TOL = 0.0005
 
 
 def _pending_swap(pcb_data, swap_info):
@@ -3574,8 +3575,8 @@ def _connector_grazes_foreign_copper(new_segments, pcb_data, p_net_id, n_net_id,
                       else config.pad_pair_clearance(pad, seg.net_id, seg.layer,
                                                      other_type='track'))
                 hit, overlap, _ = check_pad_segment_overlap(
-                    pad, seg, pc, routing_layers, _DRC_CLEARANCE_MARGIN)
-                if hit:
+                    pad, seg, pc, routing_layers, 0.0)
+                if hit and overlap > _VIA_LANDING_TOL:
                     return ('pad', pad, seg, overlap)
         # vs foreign vias (includes the partner net's escape/underpad vias)
         for via in vias:
@@ -3593,13 +3594,14 @@ def _connector_grazes_foreign_copper(new_segments, pcb_data, p_net_id, n_net_id,
                     via.y < symin - vm or via.y > symax + vm):
                 continue
             hit, overlap = check_via_segment_overlap(
-                via, seg, vclr, _DRC_CLEARANCE_MARGIN)
-            if hit:
+                via, seg, vclr, 0.0)
+            if hit and overlap > _VIA_LANDING_TOL:
                 return ('via', via, seg, overlap)
         # vs foreign tracks on the same layer (issue #246)
         for o in foreign_tracks_by_layer.get(seg.layer, ()):
             ow = o.width if getattr(o, 'width', 0) else seg.width
-            need = _obs_clr(o.net_id, seg.layer) + seg.width / 2 + ow / 2 - _DRC_CLEARANCE_MARGIN
+            req = _obs_clr(o.net_id, seg.layer) + seg.width / 2 + ow / 2
+            need = req - _VIA_LANDING_TOL
             if need <= 0:
                 continue
             if (max(o.start_x, o.end_x) < sxmin - need or
@@ -3610,17 +3612,17 @@ def _connector_grazes_foreign_copper(new_segments, pcb_data, p_net_id, n_net_id,
             d = _seg_seg_distance(seg.start_x, seg.start_y, seg.end_x, seg.end_y,
                                   o.start_x, o.start_y, o.end_x, o.end_y)
             if d < need:
-                return ('track', o, seg, need - d)
+                return ('track', o, seg, req - d)
     return None
 
 
 # #2077: a P/N transition via is graded where it LANDS, to KiCad's own
-# epsilon. The pose router clears each via site on the grid (whole cells off
-# the centreline), but _process_via_positions lays the vias at the exact
-# _pair_via_offset, off the grid, so a site the router cleared can put a via
-# inside a foreign item's clearance. There is no grid quantisation left to
-# forgive at the landing: the positions are the ones written.
-_VIA_LANDING_TOL = 0.0005
+# epsilon (_VIA_LANDING_TOL = 0.0005, defined above). The pose router clears
+# each via site on the grid (whole cells off the centreline), but
+# _process_via_positions lays the vias at the exact _pair_via_offset, off the
+# grid, so a site the router cleared can put a via inside a foreign item's
+# clearance. There is no grid quantisation left to forgive at the landing: the
+# positions are the ones written.
 
 #: Re-routes a pair may take with its rejected via sites blocked (#2077)
 #: before the rejection stands.
@@ -5249,6 +5251,56 @@ def _fold_legs_onto_middle(mid_segs, leg_segs, own_vias, net_ids):
     return mid_segs, leg_segs, folded
 
 
+def _partner_pad_track_cells(partner_pads, net_id, config, coord, layer_names):
+    """Return (N, 3) int32 (gx, gy, layer_idx) cells blocked for tracks around
+    `partner_pads`, matching `_add_pad_obstacle` geometry and pair pad clearance.
+    """
+    if not partner_pads:
+        return None
+    from obstacle_map import expand_pad_layers
+    from routing_utils import pad_blocked_cells_array
+    nlayers = len(config.layers)
+    layer_map = {l: i for i, l in enumerate(layer_names[:nlayers])}
+    rows = []
+    for pad in partner_pads:
+        if getattr(pad, 'polygons', None):
+            continue
+        expanded = [l for l in expand_pad_layers(pad.layers, config.layers)
+                    if l in layer_map]
+        if not expanded:
+            continue
+        gx, gy = coord.to_grid(pad.global_x, pad.global_y)
+        off_x = pad.global_x - gx * coord.grid_step
+        off_y = pad.global_y - gy * coord.grid_step
+        hw, hh = pad.size_x / 2.0, pad.size_y / 2.0
+        if pad.shape in ('circle', 'oval'):
+            cr = min(hw, hh)
+        elif pad.shape == 'roundrect':
+            cr = (pad.roundrect_rratio or 0.0) * min(pad.size_x, pad.size_y)
+        else:
+            cr = 0.0
+        by_margin = {}
+        for l in expanded:
+            cv = config.coupled_pair_value(net_id, pad.net_id, 'pad', l)
+            pc = (config.pad_override_clearance(cv, pad) if cv is not None
+                  else config.pad_pair_clearance(pad, net_id, l, other_type='track'))
+            m = config.stamp_track_width(l) / 2.0 + pc
+            by_margin.setdefault(m, []).append(layer_map[l])
+        for m, lidxs in by_margin.items():
+            cells = pad_blocked_cells_array(
+                gx, gy, hw, hh, m, config.grid_step, cr, None,
+                off_x, off_y, rotation_deg=pad.rect_rotation)
+            if len(cells):
+                for li in lidxs:
+                    arr = np.empty((len(cells), 3), dtype=np.int32)
+                    arr[:, :2] = cells
+                    arr[:, 2] = li
+                    rows.append(arr)
+    if not rows:
+        return None
+    return np.concatenate(rows)
+
+
 # Net-filtered keep-outs (net_keepouts.py): a hybrid leg is ONE net's track,
 # laid on its own map, so the regions binding that net are stamped into it.
 @_nk_stamping(lambda a: (a['net_id'],), lambda a: (a['obstacles'],))
@@ -5444,6 +5496,10 @@ def _route_hybrid_leg(pcb_data, net_id, config, obstacles, layer_names, coord,
         add_segments_list_as_obstacles(obstacles, _grp, config, extra_clearance=_extra)
     add_vias_list_as_obstacles(obstacles, partner_vias, config)
     add_pads_via_keepout(obstacles, partner_pads, config)
+    _partner_pad_cells = _partner_pad_track_cells(
+        partner_pads, net_id, config, coord, layer_names)
+    if _partner_pad_cells is not None and len(_partner_pad_cells):
+        obstacles.add_blocked_cells_batch(_partner_pad_cells)
     try:
         tgx, tgy = coord.to_grid(ax, ay)
         mgx, mgy = coord.to_grid(mid_pt[0], mid_pt[1])
@@ -5557,6 +5613,8 @@ def _route_hybrid_leg(pcb_data, net_id, config, obstacles, layer_names, coord,
                                                 extra_clearance=_extra)
         remove_vias_list_from_obstacles(obstacles, partner_vias, config)
         remove_pads_via_keepout(obstacles, partner_pads, config)
+        if _partner_pad_cells is not None and len(_partner_pad_cells):
+            obstacles.remove_blocked_cells_batch(_partner_pad_cells)
         if ring_cells:
             obstacles.remove_blocked_vias_batch(np.array(ring_cells, dtype=np.int32))
 

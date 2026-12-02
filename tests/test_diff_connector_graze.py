@@ -27,7 +27,7 @@ sys.path.insert(0, os.path.join(ROOT_DIR, 'py_tools'))  # #522
 
 from kicad_parser import Pad, Segment, Via, PCBData
 from routing_config import GridRouteConfig
-from diff_pair_routing import _connector_grazes_foreign_copper
+from diff_pair_routing import _connector_grazes_foreign_copper, _VIA_LANDING_TOL
 
 P_NET, N_NET = 10, 20
 CLEARANCE = 0.2
@@ -36,7 +36,7 @@ PAD_HALF = 0.15  # 0.3mm square pad
 # Track edge must clear pad edge by (width/2 + clearance); centerline distance
 # from pad center for a just-legal track = PAD_HALF + WIDTH/2 + CLEARANCE.
 LEGAL_CENTERLINE = PAD_HALF + WIDTH / 2 + CLEARANCE  # 0.45mm
-TOLERANCE = CLEARANCE * 0.05  # check_drc default --clearance-margin = 0.01mm
+TOLERANCE = _VIA_LANDING_TOL  # KiCad-exact 0.0005mm DRC epsilon
 
 
 def _pad(net_id, net_name, x, y):
@@ -87,9 +87,9 @@ def main():
     check("own-net pad ignored (connector lands on it)", r is None,
           "wrongly rejected own pad" if r else "")
 
-    # 4. Tolerance boundary matches check_drc: overlap <= tol passes, > tol rejects.
-    below = LEGAL_CENTERLINE - (TOLERANCE - 0.001)  # overlap just under tolerance
-    above = LEGAL_CENTERLINE - (TOLERANCE + 0.001)  # overlap just over tolerance
+    # 4. Tolerance boundary matches KiCad DRC epsilon (0.0005mm): <= tol passes, > tol rejects.
+    below = LEGAL_CENTERLINE - (TOLERANCE - 0.0002)  # overlap just under tolerance
+    above = LEGAL_CENTERLINE - (TOLERANCE + 0.0002)  # overlap just over tolerance
     r_below = _connector_grazes_foreign_copper([_seg(P_NET, below)], pcb, P_NET, N_NET, cfg)
     r_above = _connector_grazes_foreign_copper([_seg(P_NET, above)], pcb, P_NET, N_NET, cfg)
     check("overlap just under DRC tolerance passes", r_below is None)
