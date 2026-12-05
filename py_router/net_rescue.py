@@ -1001,6 +1001,23 @@ def _attempt_edge(pcb_data, net_id, gap, config, net_clearances,
     must not accept a route between two unrelated fragments: ecp5 GND
     'welded' a 0.35mm In1 pinch with a 0.14mm F.Cu segment 7mm away, claimed
     the link fixed every round, and the identical debris re-stacked forever."""
+    from single_ended_routing import (_block_same_net_segments_no_t,
+                                      _is_ground_net_for_no_t)
+    from routing_config import GridCoord
+    import collections
+    no_t = None
+    if env_knobs.NO_T_JUNCTIONS and not _is_ground_net_for_no_t(pcb_data, net_id):
+        # (free tips as seed keys, anchor points the walls leave open)
+        _inc = collections.Counter()
+        for _s in pcb_data.segments:
+            if _s.net_id == net_id:
+                _inc[(round(_s.start_x, 3), round(_s.start_y, 3))] += 1
+                _inc[(round(_s.end_x, 3), round(_s.end_y, 3))] += 1
+        _tips = {k for k, n in _inc.items() if n == 1}
+        _anchors = [(p.global_x, p.global_y) for p in pcb_data.pads_by_net.get(net_id, [])]
+        _anchors += [(v.x, v.y) for v in pcb_data.vias if v.net_id == net_id]
+        _anchors += list(_tips)
+        no_t = (_tips, _anchors)
     from obstacle_map import build_base_obstacle_map
     from plane_pad_tap import make_local_window
     from routing_config import GridCoord
@@ -1118,7 +1135,15 @@ def _attempt_edge(pcb_data, net_id, gap, config, net_clearances,
         else:
             src_over, tgt_over, split_err = get_net_endpoints_anchor_split(
                 window, net_id, cfg, (ax, ay), (bx, by),
-                island_points=island_points)
+                island_points=island_points,
+                segment_points=no_t[0] if no_t else None)
+        if no_t:
+            # KICAD_NO_T_JUNCTIONS: as in Phase 3, the net's own tracks are
+            # walls except near its pads, vias and free tips, so the rescue
+            # joins the net there and never mid-track or at a corner.
+            _block_same_net_segments_no_t(
+                obstacles, [s for s in window.segments if s.net_id == net_id],
+                cfg, GridCoord(cfg.grid_step), cfg.layers, no_t[1])
         if split_err:
             if endpoints is not None:
                 continue

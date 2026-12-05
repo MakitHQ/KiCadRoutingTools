@@ -1356,7 +1356,8 @@ def get_net_endpoints_anchor_split(pcb_data: PCBData, net_id: int,
                                    config: GridRouteConfig,
                                    anchor_a: Tuple[float, float],
                                    anchor_b: Tuple[float, float],
-                                   island_points: Optional[set] = None
+                                   island_points: Optional[set] = None,
+                                   segment_points: Optional[set] = None
                                    ) -> Tuple[List, List, Optional[str]]:
     """Endpoint derivation for a KNOWN gap (the scoped net_rescue window).
 
@@ -1383,6 +1384,10 @@ def get_net_endpoints_anchor_split(pcb_data: PCBData, net_id: int,
     2.48mm gap put trunk cells on BOTH sides, the route joined
     trunk-to-trunk 4.5mm from the gap, and the rescue's verify undid it
     every retry -- the net shipped open though the window route existed).
+
+    segment_points: when given, a segment end seeds the route only if its
+    (round(x,3), round(y,3)) is in the set -- KICAD_NO_T_JUNCTIONS passes the
+    net's free track tips so the rescue cannot land on a track's corner.
     """
     from net_queries import expand_pad_layers
 
@@ -1409,6 +1414,8 @@ def get_net_endpoints_anchor_split(pcb_data: PCBData, net_id: int,
         if layer_idx is None:
             continue
         for gx, gy, _li, x, y in segment_end_rows(seg, coord, layer_idx):
+            if segment_points is not None and (round(x, 3), round(y, 3)) not in segment_points:
+                continue
             _add(x, y, layer_idx, gx, gy)
     for pad in routable(drop_off_board_pads(pcb_data, pcb_data.pads_by_net.get(net_id, []))):
         gx, gy = coord.to_grid(pad.global_x, pad.global_y)

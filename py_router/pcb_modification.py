@@ -5970,6 +5970,8 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
     from connectivity import COINCIDENCE_TOL
     from obstacle_map import resolve_hole_clearance
     from keep_away import band_meter
+    import env_knobs
+    from single_ended_routing import _is_ground_net_for_no_t
 
     # #1038: the board's DECLARED copper-to-hole floor, not the flat 0.20. The
     # smoother CHOOSES where new copper goes (a shortcut replacing a staircase
@@ -6270,6 +6272,11 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
             net_vias = vias_by_net.get(net_id, [])
             # #2006: built per net, after the nets before it were smoothed.
             in_band = band_meter(pcb_data, config, net_id) if config is not None else None
+            # KICAD_NO_T_JUNCTIONS: the router kept this net's tracks from
+            # meeting away from pads and vias; a connector must not undo that
+            # by cutting across or onto the net's own copper.
+            no_new_contact = (bool(env_knobs.NO_T_JUNCTIONS)
+                              and not _is_ground_net_for_no_t(pcb_data, net_id))
 
             candidates = [s for s in net_segs
                           if not getattr(s, 'graphic', False)
@@ -6431,6 +6438,53 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
                                             width=w, layer=layer, net_id=net_id), o)
                                 if d < r:
                                     touches.append((pt_on_chain[0], pt_on_chain[1], k, r))
+
+                        # Same-net tracks and vias near the chain that a connector
+                        # must not newly touch (no-T-junction nets only).
+                        own_segs = []
+                        own_vias = []
+                        if no_new_contact:
+                            _m = max((o.width for o in net_segs), default=w) + w
+                            own_segs = [o for o in net_segs
+                                        if id(o) not in chain_ids and o.layer == layer
+                                        and max(o.start_x, o.end_x) >= _bb[0] - _m
+                                        and min(o.start_x, o.end_x) <= _bb[2] + _m
+                                        and max(o.start_y, o.end_y) >= _bb[1] - _m
+                                        and min(o.start_y, o.end_y) <= _bb[3] + _m]
+                            own_vias = list(net_vias)
+
+                        def adds_contact(pts):
+                            # Each touch within reach of the connector's two kept
+                            # endpoints is already there on the original copper;
+                            # 1.5x reach keeps a 45-degree departure from a
+                            # shared endpoint clear of the sibling it leaves.
+                            last = len(pts) - 2
+                            for q in range(last + 1):
+                                ax, ay = pts[q]
+                                bx, by = pts[q + 1]
+                                L = math.hypot(bx - ax, by - ay)
+                                if L <= 1e-9:
+                                    continue
+                                ux, uy = (bx - ax) / L, (by - ay) / L
+                                for o in own_segs:
+                                    r = (o.width + w) / 2.0 + COINCIDENCE_TOL
+                                    t0 = 1.5 * r if q == 0 else 0.0
+                                    t1 = 1.5 * r if q == last else 0.0
+                                    if L <= t0 + t1:
+                                        continue
+                                    leg = Segment(start_x=ax + ux * t0, start_y=ay + uy * t0,
+                                                  end_x=bx - ux * t1, end_y=by - uy * t1,
+                                                  width=w, layer=layer, net_id=net_id)
+                                    if segment_to_segment_closest_points(leg, o)[0] < r:
+                                        return True
+                                for v in own_vias:
+                                    r = getattr(v, 'size', 0.0) / 2.0 + w / 2.0 + COINCIDENCE_TOL
+                                    if (math.hypot(v.x - pts[0][0], v.y - pts[0][1]) < 1.5 * r or
+                                            math.hypot(v.x - pts[-1][0], v.y - pts[-1][1]) < 1.5 * r):
+                                        continue
+                                    if _pt_seg_dist(v.x, v.y, ax, ay, bx, by) < r:
+                                        return True
+                            return False
 
                         # Greedy farthest-reachable-vertex shortcutting, in TWO
                         # phases (#536, #958). Phase 1 is the original rule --
@@ -6614,7 +6668,8 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
                                         if all(clears_m(pts[q][0], pts[q][1],
                                                         pts[q + 1][0], pts[q + 1][1])
                                                for q in range(len(pts) - 1)) \
-                                                and band_kept(poly, i, j, pts):
+                                                and band_kept(poly, i, j, pts) \
+                                                and not (no_new_contact and adds_contact(pts)):
                                             found = (j, pts)
                                             break
                                     if found:
