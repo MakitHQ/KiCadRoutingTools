@@ -8,9 +8,9 @@ The repair must join the two GND halves through that gap. On main, under
 
 * off, 2.4 mm gap: the join crosses at the net's 0.6 mm;
 * off, 0.9 mm gap (0.6 mm does not fit): no GND copper below 0.6 mm crosses;
-* off, two GND zone polygons, 3.0 mm gap: main widened the join to 0.8 mm;
-  it is not stopped at the net's 0.6 mm (the first version of this fix
-  widened from 0.6 to 1.2 and stopped at 0.6);
+* off, two GND zone polygons, 3.0 mm gap: the join stops at the net's
+  0.6 mm (main widened it to 0.8 mm; a join never widens past the net's own
+  width, so long joins do not become unrequested power trunks);
 * fab: the same joins as before (0.4 mm, 0.2 mm);
 * off, 0.9 mm gap, GND's 0.6 mm from a .kicad_dru rule rather than
   --power-nets: the guaranteed-join gate used to cross the gap at the run's
@@ -145,8 +145,8 @@ def test_off_lays_nothing_narrower_through_a_narrow_gap():
     assert _repair(0.9, 'off') == []
 
 
-def test_off_is_not_narrower_than_main_on_two_polygons():
-    assert _repair(3.0, 'off', two_polygons=True) == [0.8]
+def test_off_stops_at_the_nets_width_on_two_polygons():
+    assert _repair(3.0, 'off', two_polygons=True) == [0.6]
 
 
 def test_fab_is_unchanged():
@@ -166,7 +166,7 @@ def test_off_holds_a_rule_width_in_the_gate_and_the_oracle_map():
 
 TESTS = [test_off_crosses_at_the_nets_width,
          test_off_lays_nothing_narrower_through_a_narrow_gap,
-         test_off_is_not_narrower_than_main_on_two_polygons,
+         test_off_stops_at_the_nets_width_on_two_polygons,
          test_fab_is_unchanged,
          test_off_holds_a_rule_width_in_the_gate_and_the_oracle_map]
 

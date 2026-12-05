@@ -883,14 +883,17 @@ def plane_join_widths(policy: str, min_w: float, max_w: float, default_w: float,
     * ``board``: down to the net's rule floor, never below it: the joins start
       at max(min_w, floor_w), the last resort at max(default_w, floor_w).
     * ``fab``: unchanged (min_w .. max_w, last resort default_w).
-    Under ``off`` and ``board`` the max never drops under the min."""
+    Under ``off`` and ``board`` a join never widens past the net's own width
+    (min(max_w, requested_w)): a long join drawn at 2 mm is a power trunk the
+    board never asked for, and it cuts every pour it crosses. The max never
+    drops under the min."""
     if policy == 'off':
         lo, narrow = max(min_w, requested_w), requested_w
     elif policy == 'board':
         lo, narrow = max(min_w, floor_w), max(default_w, floor_w)
     else:
         return min_w, max_w, default_w
-    return lo, max(max_w, lo), narrow
+    return lo, max(lo, min(max_w, requested_w)), narrow
 
 
 def _plane_join_width_resolver(config, pcb_data, input_file, net_ids,
@@ -909,7 +912,8 @@ def _plane_join_width_resolver(config, pcb_data, input_file, net_ids,
     None = read the plane nets' widths from the board's own net classes and
     .kicad_dru, as route.py does with --track-width omitted; {} = an explicit
     --track-width, which a layer's rule window still clamps (#2014).
-    ``board`` reads each net's rule floor on the layer. ``design_rules`` is
+    ``board`` reads each net's rule floor on the layer and caps the join at
+    the net's own width, read as under ``off``. ``design_rules`` is
     the calling step's resolved DesignRules; None = read the board's own."""
     from fab_tiers import get_escalation_policy
     policy, floors = get_escalation_policy()
@@ -928,33 +932,36 @@ def _plane_join_width_resolver(config, pcb_data, input_file, net_ids,
             print(f"{YELLOW}Warning: plane-join widths: design rules "
                   f"unavailable ({e}); using --track-width.{RESET}")
 
+    # Each plane net's own width (power width > per-layer > net class >
+    # --track-width): the join's ceiling under off and board, and under off
+    # its floor too.
+    if net_track_widths is None:
+        ntw, nlw = {}, {}
+        for nid in (net_ids if rules is not None else ()):
+            w, by_layer = rules.track_draw_widths(nid, config.layers)
+            if w:
+                ntw[nid] = w
+            if by_layer:
+                nlw[nid] = by_layer
+    else:
+        # as apply_net_widths merges them: the config's own entries win
+        ntw = dict(net_track_widths)
+        ntw.update(config.net_track_widths or {})
+        nlw = dict(net_layer_widths or {})
+        if not net_track_widths and rules is not None:
+            for nid in net_ids:
+                if nid in nlw:
+                    continue
+                xl = {l: rules.clamp_track_width(nid, l, default_w)
+                      for l in config.layers}
+                if any(abs(w - default_w) > 1e-9 for w in xl.values()):
+                    nlw[nid] = xl
+    wcfg = replace(config, net_track_widths=ntw, net_layer_widths=nlw)
+
+    def own_width(nid, layers):
+        return max(wcfg.get_net_track_width(nid, l) for l in layers)
+
     if policy == 'off':
-        if net_track_widths is None:
-            ntw, nlw = {}, {}
-            for nid in (net_ids if rules is not None else ()):
-                w, by_layer = rules.track_draw_widths(nid, config.layers)
-                if w:
-                    ntw[nid] = w
-                if by_layer:
-                    nlw[nid] = by_layer
-        else:
-            # as apply_net_widths merges them: the config's own entries win
-            ntw = dict(net_track_widths)
-            ntw.update(config.net_track_widths or {})
-            nlw = dict(net_layer_widths or {})
-            if not net_track_widths and rules is not None:
-                for nid in net_ids:
-                    if nid in nlw:
-                        continue
-                    xl = {l: rules.clamp_track_width(nid, l, default_w)
-                          for l in config.layers}
-                    if any(abs(w - default_w) > 1e-9 for w in xl.values()):
-                        nlw[nid] = xl
-        wcfg = replace(config, net_track_widths=ntw, net_layer_widths=nlw)
-
-        def own_width(nid, layers):
-            return max(wcfg.get_net_track_width(nid, l) for l in layers)
-
         def resolve(nid, layers):
             return plane_join_widths(policy, min_w, max_w, default_w,
                                      own_width(nid, layers))
@@ -972,8 +979,8 @@ def _plane_join_width_resolver(config, pcb_data, input_file, net_ids,
         if rules is not None:
             floor_w = max([floor_w] + [rules.floor('track_width', nid, l) or 0.0
                                        for l in layers])
-        return plane_join_widths(policy, min_w, max_w, default_w, default_w,
-                                 floor_w)
+        return plane_join_widths(policy, min_w, max_w, default_w,
+                                 own_width(nid, layers), floor_w)
     return resolve
 
 

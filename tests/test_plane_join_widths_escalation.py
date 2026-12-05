@@ -7,6 +7,7 @@ regions from the 0.2 mm REPAIR_MIN_TRACK_WIDTH up, and its last-resort bridge
 Now each plane net gets its own range: under `off` nothing
 narrower than that net's width (two nets asking x and y each get theirs),
 under `board` nothing below that net's rule floor, under `fab` unchanged.
+Under `off` and `board` a join never widens past the net's own width.
 """
 import os
 import shutil
@@ -31,8 +32,8 @@ def test_resolver_takes_the_strictest_layer():
         fab_tiers.set_escalation_policy('off')
         resolve = _plane_join_width_resolver(
             cfg, None, '', [1], {}, {1: {'F.Cu': 0.3, 'B.Cu': 0.6}}, 0.2, 2.0)
-        assert resolve(1, ['F.Cu']) == (0.3, 2.0, 0.3)
-        assert resolve(1, ['F.Cu', 'B.Cu']) == (0.6, 2.0, 0.6)
+        assert resolve(1, ['F.Cu']) == (0.3, 0.3, 0.3)
+        assert resolve(1, ['F.Cu', 'B.Cu']) == (0.6, 0.6, 0.6)
     finally:
         fab_tiers.set_escalation_policy(*prev)
 
@@ -45,9 +46,9 @@ def test_resolver_reads_power_and_class_widths_per_net():
         fab_tiers.set_escalation_policy('off')
         resolve = _plane_join_width_resolver(
             cfg, None, '', [1, 2, 3], {2: 0.4}, {}, 0.2, 2.0)
-        assert resolve(1, ['In1.Cu']) == (0.5, 2.0, 0.5)    # power width
-        assert resolve(2, ['In1.Cu']) == (0.4, 2.0, 0.4)    # class width
-        assert resolve(3, ['In1.Cu']) == (0.3, 2.0, 0.3)    # --track-width
+        assert resolve(1, ['In1.Cu']) == (0.5, 0.5, 0.5)    # power width
+        assert resolve(2, ['In1.Cu']) == (0.4, 0.4, 0.4)    # class width
+        assert resolve(3, ['In1.Cu']) == (0.3, 0.3, 0.3)    # --track-width
         # the caller's config is left alone
         assert cfg.net_track_widths == {}
         fab_tiers.set_escalation_policy('fab')
@@ -85,12 +86,12 @@ def test_resolver_reads_the_board_rules():
         fab_tiers.set_escalation_policy('off')
         resolve = _plane_join_width_resolver(
             cfg, pcb, board, [gnd, other], None, None, 0.2, 2.0)
-        assert resolve(gnd, ['B.Cu']) == (0.5, 2.0, 0.5)
+        assert resolve(gnd, ['B.Cu']) == (0.5, 0.5, 0.5)
         fab_tiers.set_escalation_policy('board', {'track_width': 0.15})
         resolve = _plane_join_width_resolver(
             cfg, pcb, board, [gnd, other], None, None, 0.2, 2.0)
-        assert resolve(gnd, ['B.Cu']) == (0.3, 2.0, 0.3)
-        assert resolve(other, ['B.Cu']) == (0.2, 2.0, 0.25)
+        assert resolve(gnd, ['B.Cu']) == (0.3, 0.5, 0.3)
+        assert resolve(other, ['B.Cu']) == (0.2, 0.25, 0.25)
     finally:
         fab_tiers.set_escalation_policy(*prev)
         shutil.rmtree(td, ignore_errors=True)
@@ -126,8 +127,8 @@ def test_explicit_width_is_clamped_by_a_layer_rule():
         fab_tiers.set_escalation_policy('off')
         resolve = _plane_join_width_resolver(
             cfg, pcb, board, [gnd], {}, {}, 0.2, 2.0)
-        assert resolve(gnd, ['F.Cu']) == (0.2, 2.0, 0.2)
-        assert resolve(gnd, ['F.Cu', 'B.Cu']) == (0.35, 2.0, 0.35)
+        assert resolve(gnd, ['F.Cu']) == (0.2, 0.2, 0.2)
+        assert resolve(gnd, ['F.Cu', 'B.Cu']) == (0.35, 0.35, 0.35)
     finally:
         fab_tiers.set_escalation_policy(*prev)
         shutil.rmtree(td, ignore_errors=True)
@@ -150,8 +151,8 @@ def test_board_floor_from_the_callers_rules():
             cfg, pcb, out, [gnd], {}, {}, 0.2, 2.0)
         told = _plane_join_width_resolver(
             cfg, pcb, out, [gnd], {}, {}, 0.2, 2.0, design_rules=rules)
-        assert blind(gnd, layers) == (0.2, 2.0, 0.25)
-        assert told(gnd, layers) == (0.3, 2.0, 0.3)
+        assert blind(gnd, layers) == (0.2, 0.25, 0.25)
+        assert told(gnd, layers) == (0.3, 0.3, 0.3)
     finally:
         fab_tiers.set_escalation_policy(*prev)
         shutil.rmtree(td, ignore_errors=True)
