@@ -1946,6 +1946,18 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
                                      f" stay where they are" if _capmv666
                                      else ""))
                             continue
+                    # #581: a positive same-net pad clearance forbids vias in
+                    # pads, and the dogbone ladder's via-in-pad clamp does not
+                    # read it -- judge the escape's vias here.
+                    if _short666 is None and \
+                            (getattr(config, 'same_net_pad_clearance', None) or -1.0) > 0:
+                        from fab_notes import via_in_pad_sites
+                        if via_in_pad_sites(_gvias, pcb_data.pads_by_net):
+                            print(f"    bare-ball escape: "
+                                  f"{_pad.component_ref}.{_pad.pad_number} "
+                                  f"declined (its via lands in a pad and the "
+                                  f"same-net pad clearance forbids that, #581)")
+                            continue
                     if _short666 is not None:
                         print(f"    bare-ball escape: "
                               f"{_pad.component_ref}.{_pad.pad_number} "
