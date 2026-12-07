@@ -3565,6 +3565,12 @@ def extract_diff_pair_base(net_name: str) -> Optional[Tuple[str, bool, str]]:
     if dpm_match and (not dpm_match.group(1) or not dpm_match.group(1)[-1].isalpha()):
         return (dpm_match.group(1) + 'D', dpm_match.group(2).upper() == 'PLUS', 'DP')
 
+    # USB data lines with trailing underscore suffix: USB_DPLUS_MCU / USB_DMINUS_MCU.
+    dpm_infix = re.match(r'^(.*?)D(PLUS|MINUS)(_[A-Za-z0-9_]+)$', net_name, re.IGNORECASE)
+    if dpm_infix and (not dpm_infix.group(1) or not dpm_infix.group(1)[-1].isalpha()):
+        return (dpm_infix.group(1) + 'D' + dpm_infix.group(3),
+                dpm_infix.group(2).upper() == 'PLUS', 'DP')
+
     # USB data lines: DP / DM / DN (case-insensitive, e.g. USB_DP / USB_DM,
     # USB_DP / USB_DN, D+ aliases). P is positive; M and N are negative (issue
     # #143: tigard names its USB pair /USB_DP + /USB_DN). Same letter-boundary
@@ -3572,6 +3578,14 @@ def extract_diff_pair_base(net_name: str) -> Optional[Tuple[str, bool, str]]:
     dpm_match = re.match(r'^(.*?)D([PMN])$', net_name, re.IGNORECASE)
     if dpm_match and (not dpm_match.group(1) or not dpm_match.group(1)[-1].isalpha()):
         return (dpm_match.group(1) + 'D', dpm_match.group(2).upper() == 'P', 'DP')
+
+    # USB data lines with trailing underscore suffix: USB_DP_MCU / USB_DM_MCU,
+    # USB_DP_CON / USB_DN_CON. Keep the suffix in the base so each section pairs
+    # only with its own twin.
+    dpm_infix = re.match(r'^(.*?)D([PMN])(_[A-Za-z0-9_]+)$', net_name, re.IGNORECASE)
+    if dpm_infix and (not dpm_infix.group(1) or not dpm_infix.group(1)[-1].isalpha()):
+        return (dpm_infix.group(1) + 'D' + dpm_infix.group(3),
+                dpm_infix.group(2).upper() == 'P', 'DP')
 
     # Indexed P/N pair: name_P0/name_N0, name_P1/name_N1 (issue #143: daisho's
     # FE_CLK pairs CLK_P0/CLK_N0). Keep the trailing index in the base so each
@@ -3665,21 +3679,116 @@ def matches_diff_pair_patterns(net_name: str, base_name: str, patterns: List[str
                for pattern in patterns for candidate in candidates)
 
 
-def find_differential_pairs(pcb_data: PCBData, patterns: List[str]) -> Dict[str, DiffPairNet]:
+def parse_explicit_diff_pair_specs(
+    specs: Optional[List[str]],
+) -> List[Tuple[str, str]]:
+    """Parse explicit P_NET:N_NET differential pair specifications."""
+    parsed: List[Tuple[str, str]] = []
+    if not specs:
+        return parsed
+    for raw in specs:
+        for token in raw.split(','):
+            spec = token.strip()
+            if not spec:
+                continue
+            parts = spec.split(':')
+            if len(parts) != 2 or not parts[0].strip() or not parts[1].strip():
+                raise ValueError(
+                    f"expected P_NET:N_NET, got {spec!r}"
+                )
+            p_name, n_name = parts[0].strip(), parts[1].strip()
+            if p_name == n_name:
+                raise ValueError(
+                    f"differential pair halves must be distinct nets, got {spec!r}"
+                )
+            parsed.append((p_name, n_name))
+    return parsed
+
+
+def _explicit_pair_base_name(p_name: str, n_name: str) -> str:
+    """Build a readable base name for an explicit (P, N) pair."""
+    i = 0
+    limit = min(len(p_name), len(n_name))
+    while i < limit and p_name[i] == n_name[i]:
+        i += 1
+    prefix = p_name[:i].rstrip('_-./')
+    j = 0
+    while j < (limit - i) and p_name[len(p_name) - 1 - j] == n_name[len(n_name) - 1 - j]:
+        j += 1
+    suffix = p_name[len(p_name) - j:].lstrip('_-./') if j > 0 else ''
+    if prefix and suffix:
+        return f"{prefix}_{suffix}"
+    if prefix:
+        return prefix
+    return f"{p_name}/{n_name}"
+
+
+def find_differential_pairs(
+    pcb_data: PCBData,
+    patterns: List[str],
+    explicit_pairs: Optional[List[Tuple[str, str]]] = None,
+) -> Dict[str, DiffPairNet]:
     """
-    Find all differential pairs in the PCB matching the given glob patterns.
+    Find all differential pairs in the PCB matching the given glob patterns
+    and/or explicit (P_NET, N_NET) pair specifications.
 
     A pair is selected when *either* half matches the patterns (see
     matches_diff_pair_patterns), so '*_P', '*_N', or an explicit base name all
-    pull in the complete pair.
+    pull in the complete pair. Explicit pairs resolve exact net names first
+    (falling back to a unique '/'-delimited leaf name) regardless of naming
+    convention.
 
     Args:
         pcb_data: PCB data with net information
         patterns: Glob patterns for nets to treat as diff pairs (e.g., '*lvds*')
+        explicit_pairs: Optional list of (p_net_name, n_net_name) tuples
 
     Returns:
         Dict mapping base_name to DiffPair with complete P/N pairs
     """
+    complete_pairs: Dict[str, DiffPairNet] = {}
+    explicit_net_ids: Set[int] = set()
+
+    if explicit_pairs:
+        id_by_name: Dict[str, int] = {}
+        leaf_ids: Dict[str, List[int]] = {}
+        for net_id, net in pcb_data.nets.items():
+            if not net.name or net_id == 0:
+                continue
+            id_by_name[net.name] = net_id
+            leaf = net.name.rsplit('/', 1)[-1]
+            leaf_ids.setdefault(leaf, []).append(net_id)
+
+        def _resolve(spec: str) -> Optional[int]:
+            if spec in id_by_name:
+                return id_by_name[spec]
+            hits = leaf_ids.get(spec, [])
+            return hits[0] if len(hits) == 1 else None
+
+        for p_spec, n_spec in explicit_pairs:
+            p_id = _resolve(p_spec)
+            n_id = _resolve(n_spec)
+            if p_id is None or n_id is None or p_id == n_id:
+                continue
+            if p_id in explicit_net_ids or n_id in explicit_net_ids:
+                continue
+            p_real = pcb_data.nets[p_id].name
+            n_real = pcb_data.nets[n_id].name
+            base_name = _explicit_pair_base_name(p_real, n_real)
+            name = base_name if base_name not in complete_pairs else f"{p_real}/{n_real}"
+            complete_pairs[name] = DiffPairNet(
+                base_name=name,
+                p_net_id=p_id,
+                n_net_id=n_id,
+                p_net_name=p_real,
+                n_net_name=n_real,
+            )
+            explicit_net_ids.add(p_id)
+            explicit_net_ids.add(n_id)
+
+    if not patterns:
+        return complete_pairs
+
     # Key by (base_name, suffix style) so nets only pair within the same naming
     # convention (e.g. /CLK+ pairs with /CLK-, never with an unrelated /CLK_N)
     pairs: Dict[Tuple[str, str], DiffPairNet] = {}
@@ -3689,7 +3798,7 @@ def find_differential_pairs(pcb_data: PCBData, patterns: List[str]) -> Dict[str,
     # only catches one half can still pull in its sibling below.
     for net_id, net in pcb_data.nets.items():
         net_name = net.name
-        if not net_name or net_id == 0:
+        if not net_name or net_id == 0 or net_id in explicit_net_ids:
             continue
 
         # Try to extract diff pair info
@@ -3716,7 +3825,6 @@ def find_differential_pairs(pcb_data: PCBData, patterns: List[str]) -> Dict[str,
     # Filter to only complete pairs whose key was matched, keyed by base name
     # (disambiguate with the suffix style in the unlikely case two conventions
     # share a base name)
-    complete_pairs: Dict[str, DiffPairNet] = {}
     for key, pair in pairs.items():
         if key not in matched_keys:
             continue

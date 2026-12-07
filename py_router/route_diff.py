@@ -58,7 +58,8 @@ from connectivity import (
     is_edge_stub, get_net_endpoints, find_connected_segment_positions
 )
 from net_queries import (
-    find_differential_pairs, get_all_unrouted_net_ids, get_chip_pad_positions,
+    find_differential_pairs, parse_explicit_diff_pair_specs,
+    get_all_unrouted_net_ids, get_chip_pad_positions,
     compute_mps_net_ordering, find_pad_nearest_to_position,
     expand_net_patterns, matches_diff_pair_patterns,
     resolve_gnd_net_id, gnd_candidate_names, filter_routable_nets
@@ -761,6 +762,9 @@ def batch_route_diff_pairs(input_file: str, output_file: str, net_names: List[st
                 # .kicad_pro so later steps honor them without the flag.
                 cancel_check=None,
                 progress_callback=None,
+                # Optional explicit (P_NET, N_NET) differential pair bindings so
+                # arbitrary net names pair without relying on suffix heuristics.
+                explicit_pairs: Optional[List[Tuple[str, str]]] = None,
                 # --quick LEVEL (route.py's): 2, the seed judge, skips the
                 # passes that only polish copper for shipping (the cleanup's
                 # graze/cycle passes, the seam re-asks, the plane-fragility
@@ -1082,7 +1086,9 @@ def batch_route_diff_pairs(input_file: str, output_file: str, net_names: List[st
     # rule #1293, the class "(diff pair)" rule #1542, a class-scoped rule
     # #1526) is floored at that rule alone (per pair, below), never at #441 /
     # #530 / #1145.
-    _target_pairs = list(find_differential_pairs(pcb_data, net_names).values())
+    _target_pairs = list(
+        find_differential_pairs(pcb_data, net_names, explicit_pairs=explicit_pairs).values()
+    )
     _coupled_floor, _coupled_map = coupled_pair_floors(
         pcb_data, input_file, _target_pairs, _routable_layers,
         net_clearances=net_clearances, run_clearance=clearance)
@@ -1435,7 +1441,9 @@ def batch_route_diff_pairs(input_file: str, output_file: str, net_names: List[st
                                    copper_layers=_cu_all)
             _by_layer = {l: set() for l in layers}
             _scoped = False     # a layer-scoped rule sizes some member somewhere
-            for _pn, _pr in find_differential_pairs(pcb_data, net_names).items():
+            for _pn, _pr in find_differential_pairs(
+                pcb_data, net_names, explicit_pairs=explicit_pairs
+            ).items():
                 for nid in (_pr.p_net_id, _pr.n_net_id):
                     _base = _dr.draw_size('track_width', nid, default=track_width,
                                           diff_pair=_pn)
@@ -1589,8 +1597,10 @@ def batch_route_diff_pairs(input_file: str, output_file: str, net_names: List[st
     # self-checks) reads the coupled-pair rule through pair_clearance.
     config.coupled_pair_clearances = _coupled_map
 
-    # Find differential pairs from all provided nets
-    diff_pairs: Dict[str, DiffPairNet] = find_differential_pairs(pcb_data, net_names)
+    # Find differential pairs from all provided nets and explicit pair specs
+    diff_pairs: Dict[str, DiffPairNet] = find_differential_pairs(
+        pcb_data, net_names, explicit_pairs=explicit_pairs
+    )
     diff_pair_net_ids = set()  # Net IDs that are part of differential pairs
 
     # Detect AC-coupled XNets (#196): differential pairs split into two base-named
@@ -3712,6 +3722,11 @@ Examples:
                              f"and report only, default: {defaults.KEEP_AWAY_COST})")
 
     # Differential pair routing options
+    parser.add_argument("--diff-pair", action="append", nargs="+", dest="diff_pairs",
+                        metavar="P_NET:N_NET",
+                        help="Explicit differential pair specification as P_NET:N_NET "
+                             "(can be repeated). Pairs the named nets directly without "
+                             "relying on naming-convention suffix heuristics.")
     parser.add_argument("--diff-pair-gap", type=float, default=None,
                         help="Gap between P and N traces of differential pairs in mm "
                              "(default: the board Default net-class diff_pair_gap, else 0.101)")
@@ -4077,6 +4092,14 @@ Examples:
     pcb_data = parse_kicad_pcb(args.input_file)
 
     # Combine positional net_patterns and --nets argument
+    explicit_pairs = []
+    if args.diff_pairs:
+        flat_specs = [spec for group in args.diff_pairs for spec in group]
+        try:
+            explicit_pairs = parse_explicit_diff_pair_specs(flat_specs)
+        except ValueError as _dpe:
+            parser.error(f"--diff-pair: {_dpe}")
+
     all_patterns = list(args.net_patterns) if args.net_patterns else []
     if args.nets:
         all_patterns.extend(args.nets)
@@ -4088,28 +4111,44 @@ Examples:
 
     # --force-reroute rips every selected pair; without an explicit scope that
     # would be every pair on the board (route.py refuses the same way).
-    if args.force_reroute and not all_patterns:
+    if args.force_reroute and not all_patterns and not explicit_pairs:
         parser.error("--force-reroute requires an explicit net scope "
-                     "(--nets or positional patterns): it rips every "
+                     "(--nets, --diff-pair, or positional patterns): it rips every "
                      "selected pair")
 
-    # Default to "*" (all nets) if no patterns specified
-    if not all_patterns:
+    # Default to "*" (all nets) if no patterns or explicit pairs specified
+    if not all_patterns and not explicit_pairs:
         all_patterns = ["*"]
 
-    # Warn loudly about any pattern that matches no REAL net, instead of silently
-    # routing fewer pairs than asked for (issue #143). expand_net_patterns passes
-    # an exact name through even when the board has no such net, so check the
-    # expansion against the actual net names.
+    # Warn loudly about any pattern or explicit pair net that matches no REAL net,
+    # instead of silently routing fewer pairs than asked for (issue #143).
     real_names = {n.name for n in pcb_data.nets.values() if n.name}
+    leaf_counts = {}
+    for _rn in real_names:
+        _lf = _rn.rsplit('/', 1)[-1]
+        leaf_counts[_lf] = leaf_counts.get(_lf, 0) + 1
+    for _p_name, _n_name in explicit_pairs:
+        for _nm in (_p_name, _n_name):
+            if _nm not in real_names and leaf_counts.get(_nm, 0) != 1:
+                print(f"WARNING: --diff-pair net '{_nm}' matched no unique net in this board.")
     for pat in all_patterns:
         if pat == "*":
             continue
         if not any(nm in real_names for nm in expand_net_patterns(pcb_data, [pat])):
             print(f"WARNING: net pattern '{pat}' matched no net in this board.")
 
-    # Expand patterns to net names
-    net_names = expand_net_patterns(pcb_data, all_patterns)
+    # Expand patterns to net names and include all explicit pair nets
+    net_names = expand_net_patterns(pcb_data, all_patterns) if all_patterns else []
+    if explicit_pairs:
+        resolved_explicit_pairs = find_differential_pairs(pcb_data, [], explicit_pairs=explicit_pairs)
+        seen_nets = set(net_names)
+        for _pr in resolved_explicit_pairs.values():
+            for _nm in (_pr.p_net_name, _pr.n_net_name):
+                if _nm and _nm not in seen_nets:
+                    net_names.append(_nm)
+                    seen_nets.add(_nm)
+        if not all_patterns:
+            all_patterns = list(net_names)
 
     if not net_names:
         print("No nets matched the given patterns!")
@@ -4241,6 +4280,7 @@ Examples:
                 add_teardrops=args.add_teardrops,
                 force_reroute=args.force_reroute,
                 net_name_patterns=all_patterns,
+                explicit_pairs=explicit_pairs or None,
                 json_out=args.json_out)
 
     # Make the output project's DRC design rules consistent with the floors we
