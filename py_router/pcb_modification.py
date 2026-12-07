@@ -1561,7 +1561,8 @@ class PlaneCleanupDelta(NamedTuple):
 
 def compute_plane_copper_cleanup(pcb, plane_net_names, clearance: float,
                                  grid_step: float, board_edge_clearance: float,
-                                 progress_callback=None) -> "PlaneCleanupDelta":
+                                 progress_callback=None,
+                                 net_clearances=None) -> "PlaneCleanupDelta":
     """Board-level core of the plane-copper cleanup (issues #84, #308, #319).
 
     Runs the ONE shared run_post_route_cleanup pipeline the signal fronts use --
@@ -1583,6 +1584,12 @@ def compute_plane_copper_cleanup(pcb, plane_net_names, clearance: float,
     which every pass that lays or moves copper here honours. It is required, not
     defaulted: a run that left it out graded its connectors at the track
     clearance alone and shipped them inside the edge clearance.
+
+    ``net_clearances`` is the net-class clearance map ({net_id: mm}, keyed by
+    ``pcb``'s own ids) that the copper-moving passes price each foreign net
+    at, KiCad's pairwise max(class A, class B). Without it every pass graded
+    foreign copper at the flat ``clearance``: a smoothed V3V3_PI strap (class
+    0.127) shipped 0.133 from a SPI3_MOSI pad whose class demands 0.15.
     """
     from types import SimpleNamespace
     from cleanup_pipeline import run_post_route_cleanup
@@ -1594,7 +1601,8 @@ def compute_plane_copper_cleanup(pcb, plane_net_names, clearance: float,
 
     plane_results: list = []
     _cfg = SimpleNamespace(clearance=clearance, grid_step=grid_step,
-                           board_edge_clearance=board_edge_clearance)
+                           board_edge_clearance=board_edge_clearance,
+                           net_clearances=dict(net_clearances or {}))
     _outcome = run_post_route_cleanup(
         plane_results, pcb, scope, _cfg,
         label='Plane ', phantom=False, via_nudge=False, neck=False,
@@ -1608,7 +1616,9 @@ def compute_plane_copper_cleanup(pcb, plane_net_names, clearance: float,
 
 
 def clean_plane_copper(output_file: str, plane_net_names, clearance: float,
-                       grid_step: float, board_edge_clearance: float) -> Tuple[int, int]:
+                       grid_step: float, board_edge_clearance: float,
+                       net_clearances_by_name=None,
+                       project_from: Optional[str] = None) -> Tuple[int, int]:
     """FILE front for the plane-copper cleanup: parse the plane tool's OUTPUT
     FILE, compute the cleanup delta via compute_plane_copper_cleanup (the shared
     board-level core), and rewrite the file (stripping removed segments/vias,
@@ -1618,6 +1628,11 @@ def clean_plane_copper(output_file: str, plane_net_names, clearance: float,
     The GUI planes tab applies the SAME delta to the live pcbnew board instead of
     a file -- see kicad_routing_plugin/planes_gui.py -- so CLI and GUI plane
     copper come out identical.
+
+    The net-class clearances: ``net_clearances_by_name`` ({net name: mm}), the
+    caller's resolved map, re-keyed onto the parsed file's ids (a KiCad 10
+    board numbers its nets afresh on every parse); else the netclasses of
+    ``project_from``'s .kicad_pro (default: the output file's own sibling).
     """
     from kicad_parser import parse_kicad_pcb, board_uses_name_nets
     from kicad_writer import remove_segments_from_content, generate_segment_sexpr
@@ -1625,8 +1640,19 @@ def clean_plane_copper(output_file: str, plane_net_names, clearance: float,
     pcb = parse_kicad_pcb(output_file)
     with open(output_file, 'r', encoding='utf-8') as f:
         content = f.read()
+    if net_clearances_by_name is not None:
+        from kicad_oracle import rekey_by_name
+        _nc = rekey_by_name(net_clearances_by_name, pcb.nets)
+    else:
+        from list_nets import net_clearance_map_by_id
+        try:
+            _nc = net_clearance_map_by_id(
+                project_from or output_file,
+                {nid: n.name for nid, n in pcb.nets.items()})
+        except Exception:                                   # noqa: BLE001
+            _nc = {}
     delta = compute_plane_copper_cleanup(pcb, plane_net_names, clearance, grid_step,
-                                         board_edge_clearance)
+                                         board_edge_clearance, net_clearances=_nc)
     if delta.is_empty:
         return 0, 0
 

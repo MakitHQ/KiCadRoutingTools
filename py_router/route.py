@@ -8376,7 +8376,12 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                     _cs, _cr = clean_plane_copper(
                         output_file, sorted(set(_zn)),
                         config.clearance, config.grid_step,
-                        config.board_edge_clearance)
+                        config.board_edge_clearance,
+                        # the run's class map: the cleanup's re-bends and
+                        # shifts price each foreign net at its own class
+                        # (KiCad's pairwise max), not the flat clearance
+                        net_clearances_by_name=config.net_clearances_by_name(
+                            pcb_data.nets))
                     print(f"  [finalize timing] cleanup leg: "
                           f"{_time9.time() - _t9:.1f}s")
                     if _cs or _cr:

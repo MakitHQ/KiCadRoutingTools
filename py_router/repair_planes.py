@@ -3703,7 +3703,8 @@ def _repair_planes_all(
             _out = run_post_route_cleanup(
                 _res_wrap, pcb_data, _scope,
                 SimpleNamespace(clearance=clearance, grid_step=grid_step,
-                                board_edge_clearance=_reconnect_edge()),
+                                board_edge_clearance=_reconnect_edge(),
+                                net_clearances=dict(config.net_clearances or {})),
                 label='Plane ', phantom=False, via_nudge=False, neck=False,
                 smooth=True, microshift_max_shift=grid_step,
                 # 13 passes that reported nothing: the status bar sat on the
@@ -4287,7 +4288,8 @@ Examples:
         _snapped, _removed = clean_plane_copper(
             args.output_file, net_names, args.clearance, args.grid_step,
             effective_board_edge_clearance(
-                args.input_file, args.board_edge_clearance if _edge_given else 0.0))
+                args.input_file, args.board_edge_clearance if _edge_given else 0.0),
+            net_clearances_by_name=LAST_NET_CLEARANCES_BY_NAME)
         if _snapped or _removed:
             print(f"Plane cleanup: closed {_snapped} stub gap(s), trimmed {_removed} dead-end segment(s)")
         # Castellated landings (run-6 fix 1.7): reconnect/tap copper that

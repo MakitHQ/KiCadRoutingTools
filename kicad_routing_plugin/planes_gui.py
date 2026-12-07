@@ -2053,9 +2053,20 @@ class PlanesTab(wx.Panel):
             # Runs on the UI thread, so it reports through _apply_status (which
             # forces the repaint) rather than the engine-thread callback. This
             # is the shared 13-pass pipeline -- it named none of its passes.
+            # The board's net classes, keyed by the live board's ids.
+            _nc = {}
+            if self.board_filename:
+                try:
+                    from list_nets import net_clearance_map_by_id
+                    _nc = net_clearance_map_by_id(
+                        self.board_filename,
+                        {nid: n.name for nid, n in pcb.nets.items()})
+                except Exception:                           # noqa: BLE001
+                    _nc = {}
             delta = compute_plane_copper_cleanup(
                 pcb, names, clearance, grid_step,
                 max(_edge_rule, fab_edge_floor(self.board_filename or None)),
+                net_clearances=_nc,
                 progress_callback=(lambda c, t, m:
                                    self._apply_status(f"{m} ({c}/{t})" if t else m)))
             if delta.is_empty:
